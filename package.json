@@ -11,10 +11,13 @@
     "preview": "vite preview --host 127.0.0.1 --port 5206 --strictPort",
     "serve:detached": "node scripts/serve.mjs start",
     "serve:restart": "node scripts/serve.mjs restart",
-    "serve:stop": "node scripts/serve.mjs stop"
+    "serve:stop": "node scripts/serve.mjs stop",
+    "test:coverage": "vitest run --coverage"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "@vitest/coverage-istanbul": "5.1.0",
+    "jsdom": "31.0.1",
     "typescript": "^7.0.2",
     "vite": "^8.3.5",
     "vitest": "^5.1.0"
