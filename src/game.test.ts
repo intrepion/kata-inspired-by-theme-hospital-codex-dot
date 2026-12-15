@@ -26,6 +26,9 @@ import {
   dismissStaff,
   path,
   ENTRANCE,
+  placementError,
+  ROOM_INFO,
+  door,
 } from "./game";
 import type { Game, RoomKind } from "./game";
 function equip(scenario: number): Game {
@@ -366,4 +369,179 @@ it("invalid saves cannot inject references, room prototypes, or oversized roster
   for (const value of cases)
     expect(() => restoreGame(JSON.stringify(value))).toThrow();
   expect(() => restoreGame(" ".repeat(150001))).toThrow();
+});
+
+describe("unavailable rooms and inconsistent inspection records", () => {
+  it("routes new patients away from a loaded room and drops a disappeared treatment target", () => {
+    const g = createGame(2);
+    for (const [x, y] of [
+      [1, 1],
+      [3, 3],
+    ]) {
+      expect(buildRoom(g, "consult", x, y)).toBe("");
+      expect(hireStaff(g, "clinician")).toBe("");
+      expect(assignStaff(g, g.staff.at(-1)!.id, g.rooms.at(-1)!.id)).toBe("");
+    }
+    const [left, right] = g.rooms;
+    const add = (
+      target: number | null,
+      mode: "walking" | "waiting" | "service",
+      stage: "consult" | "treat" = "consult",
+    ) => {
+      const p = {
+        id: g.nextId++,
+        ailment: "echo" as const,
+        stage,
+        mode,
+        target,
+        ...ENTRANCE,
+        patience: 100,
+        arrived: g.tick,
+        progress: 0,
+      };
+      g.patients.push(p);
+      g.spawned++;
+      return p;
+    };
+    const busy = add(left.id, "service");
+    const routed = add(null, "walking");
+    step(g);
+    expect(routed.target).toBe(right.id);
+    g.rooms = g.rooms.filter((r) => r !== left);
+    step(g);
+    expect(busy.mode).toBe("walking");
+    expect(busy.target).toBeNull();
+    expect(dismissStaff(g, 99999)).toMatch(/no longer exists/i);
+    expect(() => createGame(99)).toThrow(/unknown scenario/i);
+  });
+
+  it("rejects internally inconsistent room, staff, patient, grant and outcome records", () => {
+    const ag = equip(0);
+    const room = ag.rooms[0];
+    const error = (mutate: (g: Game) => void) => {
+      const g = structuredClone(ag);
+      mutate(g);
+      expect(() => restoreGame(saveGame(g))).toThrow();
+    };
+    error((g) => {
+      Object.assign(g, { grantUsed: "yes" });
+    });
+    error((g) => {
+      Object.assign(g, { status: "paused" });
+    });
+    error((g) => {
+      Object.assign(g, { reason: "x".repeat(501) });
+    });
+    error((g) => {
+      Object.assign(g.staff[0], { role: "porter" });
+    });
+    error((g) => {
+      g.staff[0].name = "x".repeat(41);
+    });
+    error((g) => {
+      Object.assign(g.rooms[0], {
+        kind: "groove",
+        purchasePrice: ROOM_INFO.groove.cost,
+      });
+    });
+    error((g) => {
+      g.spawned = 1;
+    });
+    error((g) => {
+      g.grantUsed = true;
+    });
+    error((g) => {
+      g.status = "lost";
+    });
+    error((g) => {
+      g.tick = 720;
+    });
+    const put = (g: Game, changes: Record<string, unknown> = {}) => {
+      g.patients.push({
+        id: g.nextId++,
+        ailment: "echo",
+        stage: "consult",
+        mode: "walking",
+        target: room.id,
+        ...ENTRANCE,
+        arrived: 0,
+        patience: 10,
+        progress: 0,
+        ...changes,
+      } as Game["patients"][number]);
+      g.spawned++;
+    };
+    error((g) => put(g, { ailment: "not an ailment" }));
+    error((g) => put(g, { arrived: 1 }));
+    error((g) => put(g, { target: 9999 }));
+    error((g) => put(g, { target: g.rooms[1].id }));
+    error((g) => put(g, { target: null, mode: "waiting" }));
+    error((g) => put(g, { mode: "waiting" }));
+    error((g) => put(g, { stage: "exit" }));
+    error((g) => put(g, { patience: 0 }));
+    error((g) => {
+      for (let i = 0; i < 2; i++) put(g, { mode: "service", ...door(room) });
+    });
+  });
+});
+
+it("refuses new spending and roster changes once an inspection has ended", () => {
+  const g = equip(0);
+  while (g.status === "active") step(g);
+  expect(g.status).toBe("won");
+  const id = g.rooms[0].id,
+    staff = g.staff[0].id;
+  const snapshot = saveGame(g);
+  for (const reply of [
+    placementError(g, "consult", 2, 1),
+    hireStaff(g, "expert"),
+    assignStaff(g, staff, id),
+    dismissStaff(g, staff),
+    sellRoom(g, id),
+    grant(g),
+  ]) {
+    expect(reply).toMatch(/scenario has ended/);
+  }
+  checkOutcome(g);
+  expect(saveGame(g)).toBe(snapshot);
+  const active = createGame(1);
+  expect(placementError(active, "hangar" as never, 1, 1)).toMatch(
+    /choose a room type/i,
+  );
+  expect(hireStaff(active, "porter" as never)).toMatch(/unknown staff role/i);
+  expect(assignStaff(active, 9999, null)).toMatch(/no longer exists/i);
+  active.cash = 100_000;
+  for (let i = 0; i < 16; i++) expect(hireStaff(active, "clinician")).toBe("");
+  expect(hireStaff(active, "technician")).toMatch(/roster is full/i);
+});
+
+it("leaves a patient unassigned when a closed door cannot be reached", () => {
+  const g = equip(0);
+  const room = g.rooms[0];
+  // The patient's cell is clear, while all four exits eventually become blocked.
+  const p = {
+    id: g.nextId++,
+    x: 10,
+    y: 6,
+    ailment: "echo" as const,
+    stage: "consult" as const,
+    mode: "walking" as const,
+    target: room.id,
+    arrived: 0,
+    patience: 100,
+    progress: 0,
+  };
+  g.patients.push(p);
+  g.spawned++;
+  expect(path(g, p, door(room))).not.toBeNull();
+  for (const [x, y] of [
+    [9, 6],
+    [11, 6],
+    [10, 5],
+    [10, 7],
+  ])
+    g.rooms.push({ ...room, id: g.nextId++, x, y, width: 1, height: 1 });
+  expect(path(g, p, door(room))).toBeNull();
+  step(g);
+  expect(p.target).toBeNull();
 });
